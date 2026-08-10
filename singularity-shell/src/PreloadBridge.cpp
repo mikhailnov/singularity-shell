@@ -115,6 +115,146 @@ void PreloadBridge::installOn(QWebEnginePage* page)
         return function () { return getter(); };
     }
 
+    // --- File download bridge (FR-12) ---
+    // The desktop provider saves files via preloadApi.saveFileDialogController
+    // .saveFile({content, fileName, type, extension, ...}) — an Electron IPC
+    // call that, in the real app, opens a native save dialog and writes the
+    // bytes from the main process. Our shell has no main process, so the stock
+    // stub (a no-op) silently dropped every download once commit fab66e5 made
+    // getPlatform() resolve to Platform.Linux. Bridge it instead: turn the
+    // content into a Blob and click a hidden <a download>, which QtWebEngine
+    // surfaces as QWebEngineProfile::downloadRequested — handled in main.cpp
+    // with a QFileDialog and the suggested name. Keeps platform=Linux (so the
+    // offline "no sync" desktop alerts stay fixed) while making downloads work.
+    function triggerFileDownload(e) {
+        return new Promise(function (resolve) {
+            try {
+                var o = e || {};
+                var c = o.content;
+                var part;
+                if (c == null) {
+                    part = '';
+                } else if (typeof c === 'string') {
+                    part = c;
+                } else if (c instanceof ArrayBuffer) {
+                    part = c;
+                } else if (ArrayBuffer.isView(c)) {          // Uint8Array, Buffer, DataView
+                    part = c;
+                } else if (c.buffer instanceof ArrayBuffer) {
+                    part = c.buffer;
+                } else if (typeof c.length === 'number') {   // array-like
+                    part = new Uint8Array(c);
+                } else {
+                    part = String(c);
+                }
+                var fileName = o.fileName || 'download';
+                if (o.extension && fileName.indexOf('.') < 0)
+                    fileName += '.' + o.extension;
+                var blob = new Blob([part], { type: o.type || 'application/octet-stream' });
+                var url = URL.createObjectURL(blob);
+                var a = document.createElement('a');
+                a.href = url;
+                a.download = fileName;
+                var root = document.body || document.documentElement;
+                root.appendChild(a);
+                a.click();
+                root.removeChild(a);
+                setTimeout(function () { URL.revokeObjectURL(url); }, 10000);
+            } catch (err) {
+                console.error('preloadApi.saveFile failed:', err);
+            }
+            resolve(null);
+        });
+    }
+
+    // --- Backup bridge (FR-12) ---
+    // The desktop bundle delegates backups to the Electron main process
+    // (backupController.GET_RAW_BACKUP IPC); that client-side code is
+    // tree-shaken out of this bundle (no prepareBackupForUser/JSZip/saveAs),
+    // so the stock stub silently dropped backups. Reach the running provider
+    // instead and call its own DB dump — this.db.backup(), a worker RPC — then
+    // save the JSON through the same saveFile bridge used for downloads.
+    // Produces a complete, import-compatible personal backup (includes auth
+    // tokens: it is the user's own file). Obfuscated-logs zip is a separate item.
+    var __webpackRequire = null;   // captured once, then cached
+    function getWebpackRequire() {
+        if (__webpackRequire) return __webpackRequire;
+        try {
+            var arr = window.webpackChunksingularityapp;
+            if (!arr || typeof arr.push !== 'function') return null;
+            // Webpack 5 invokes the chunk's runtime fn (3rd element) with
+            // __webpack_require__ only inside the "needs loading" branch — i.e.
+            // when a chunkId is NOT already in the installed-chunks map. A
+            // positive id far outside the real chunk-id range reliably trips
+            // that branch and hands us __webpack_require__ with no side effects
+            // (empty module map, no network fetch). 2147483647 (2^31-1) is
+            // version-stable: webpack's deterministic chunkId strategy only ever
+            // emits small non-negative ints (current build: 94..939), so this
+            // value can never collide with a real chunk across vendor updates.
+            // Result is cached, so this pushes at most once.
+            arr.push([[2147483647], {}, function (r) { __webpackRequire = r; }]);
+            return __webpackRequire;
+        } catch (e) {
+            console.error('singularity-shell: getWebpackRequire failed', e);
+            return null;
+        }
+    }
+
+    var __provider = null;   // resolved once, then cached
+    function findProvider(wr) {
+        if (__provider) return __provider;
+        try {
+            // The module cache is a closure-local of __webpack_require__ (not
+            // exposed as a property), but the factory map is (.m), and calling
+            // wr(id) returns the already-cached exports for every booted module.
+            var modules = wr.m || {};
+            for (var id in modules) {
+                var exp;
+                try { exp = wr(id); } catch (e) { continue; }
+                var d = exp && (exp.default || exp);
+                if (d && typeof d.saveRawBackup === 'function'
+                        && typeof d.saveFile === 'function'
+                        && d.db && typeof d.db.backup === 'function') {
+                    __provider = d;
+                    return d;
+                }
+            }
+        } catch (e) {
+            console.error('singularity-shell: findProvider failed', e);
+        }
+        return null;
+    }
+
+    function todayStamp() {
+        var d = new Date();
+        function p(n) { return (n < 10 ? '0' : '') + n; }
+        return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+    }
+
+    function downloadRawBackup() {
+        return new Promise(function (resolve) {
+            var wr = getWebpackRequire();
+            if (!wr) { console.error('singularity-shell: webpack require unavailable'); return resolve(null); }
+            var provider = findProvider(wr);
+            if (!provider) { console.error('singularity-shell: provider not found'); return resolve(null); }
+            // CloneDbMode.skip === 0 (matches vendor's this.db.backup(false, CloneDbMode.skip)).
+            provider.db.backup(false, 0).then(function (res) {
+                var data = res && res.data ? res.data : res;
+                provider.saveFile({
+                    content: JSON.stringify(data),
+                    type: 'application/json',
+                    fileName: 'singularity_backup_' + todayStamp() + '.json',
+                    extension: 'json',
+                    extensionName: 'Singularity Backup'
+                });
+                resolve(null);
+            }, function (e) {
+                console.error('singularity-shell: raw backup failed', e);
+                resolve(null);
+            });
+        });
+    }
+
     // --- Default stubs for every controller ---
     // Each method is an async no-op returning Promise<null> unless overridden.
     function makeStubController(methods) {
@@ -143,11 +283,20 @@ void PreloadBridge::installOn(QWebEnginePage* page)
         diskSpaceCheckerController: makeStubController(['isLowSpace']),
         quickEntryController:     makeStubController(['QUICK_ENTRY_REGISTER']),
         popupController:          makeStubController(['isVisible','open','setBounds','sendResult','close','onPopupControllerReady','updatePosition','focus']),
-        saveFileDialogController: makeStubController(['saveFile']),
+        saveFileDialogController: { saveFile: function (e) { return triggerFileDownload(e); } },
         clipboardController:      makeStubController(['clear','readText','readHTML','write','broadcastCopyCut','setContextMenuIsQuill']),
         dndController:            makeStubController(['REMOVE_CHECKLIST_FROM_EDITOR','DRAG_START','DRAG_END']),
         fetchController:          { fetch: function (url, options) { return window.fetch(url, options).then(function (r) { return r.arrayBuffer().then(function (body) { return { body: body, status: r.status, statusText: r.statusText, headers: Array.from(r.headers.entries()) }; }); }); } },
-        backupController:         makeStubController(['GET_LOG_FILE_WITH_OBFUSCATED_BACKUP','GET_RAW_BACKUP']),
+        backupController:         {
+            GET_RAW_BACKUP: function () { return downloadRawBackup(); },
+            // Deferred (FR-12 follow-up): the obfuscated logs+backup zip needs
+            // censureDb + a bundled zip lib, neither of which the desktop bundle
+            // ships. Warn instead of failing silently so the gap is visible.
+            GET_LOG_FILE_WITH_OBFUSCATED_BACKUP: function () {
+                console.warn('singularity-shell: obfuscated-logs backup is not yet implemented in the desktop wrapper (raw personal backup works).');
+                return Promise.resolve(null);
+            }
+        },
         importController:         makeStubController(['IMPORT_THINGS','IMPORT_OMNIFOCUS','IMPORT_TICKTICK','IMPORT_CSV','IMPORT_TODOIST','IMPORT_EVERNOTE','IMPORT_NOTION']),
         menuController:           makeStubController(['TOOLBAR_UPDATED','SHOW_MAIN_MENU_AS_POPUP_MENU','POPUP_MENU'])
     };
