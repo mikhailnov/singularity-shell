@@ -200,29 +200,52 @@ void PreloadBridge::installOn(QWebEnginePage* page)
         }
     }
 
-    var __provider = null;   // resolved once, then cached
+    var __provider = null;        // data provider, resolved once then cached
+    var __cloneSkip = null;       // CloneDbMode.skip, resolved alongside the provider
     function findProvider(wr) {
         if (__provider) return __provider;
         try {
             // The module cache is a closure-local of __webpack_require__ (not
-            // exposed as a property), but the factory map is (.m), and calling
-            // wr(id) returns the already-cached exports for every booted module.
+            // exposed as a property), so reading exports means calling wr(id) —
+            // which RUNS the factory for any module not yet required (side
+            // effects: listeners, timers, workers; a thrown error can poison the
+            // cache). Narrow first by cheap, side-effect-free source-text
+            // inspection, then resolve only the handful of candidates.
             var modules = wr.m || {};
             for (var id in modules) {
-                var exp;
-                try { exp = wr(id); } catch (e) { continue; }
-                var d = exp && (exp.default || exp);
-                if (d && typeof d.saveRawBackup === 'function'
-                        && typeof d.saveFile === 'function'
-                        && d.db && typeof d.db.backup === 'function') {
-                    __provider = d;
-                    return d;
+                var src;
+                try { src = String(modules[id]); } catch (e) { continue; }
+                // Provider: 'saveRawBackup' (the backup menu's entry point) is
+                // rare in factory source (3 candidates here); the provider is
+                // the one exposing both saveFile (the IPC seam we bridge) and
+                // db.backup (the worker RPC we call) — that pair is unique.
+                if (!__provider && src.indexOf('saveRawBackup') >= 0) {
+                    var exp;
+                    try { exp = wr(id); } catch (e) { exp = null; }
+                    var d = exp && (exp.default || exp);
+                    if (d && typeof d.saveFile === 'function'
+                            && d.db && typeof d.db.backup === 'function') {
+                        __provider = d;
+                    }
                 }
+                // CloneDbMode = {skip:0, clone:1, cloneIfFirstCopyToday:2}.
+                // Resolve skip from its defining module rather than hardcoding,
+                // so a vendor enum reorder can't silently change the dump mode.
+                if (__cloneSkip === null && src.indexOf('CloneDbMode') >= 0) {
+                    var exp2;
+                    try { exp2 = wr(id); } catch (e) { exp2 = null; }
+                    var cm = exp2 && (exp2.CloneDbMode || (exp2.default && exp2.default.CloneDbMode));
+                    if (cm && typeof cm === 'object' && typeof cm.skip === 'number') {
+                        __cloneSkip = cm.skip;
+                    }
+                }
+                if (__provider && __cloneSkip !== null) break;
             }
         } catch (e) {
             console.error('singularity-shell: findProvider failed', e);
         }
-        return null;
+        if (__cloneSkip === null) __cloneSkip = 0;   // vendor default (CloneDbMode.skip)
+        return __provider;
     }
 
     function todayStamp() {
@@ -237,8 +260,12 @@ void PreloadBridge::installOn(QWebEnginePage* page)
             if (!wr) { console.error('singularity-shell: webpack require unavailable'); return resolve(null); }
             var provider = findProvider(wr);
             if (!provider) { console.error('singularity-shell: provider not found'); return resolve(null); }
-            // CloneDbMode.skip === 0 (matches vendor's this.db.backup(false, CloneDbMode.skip)).
-            provider.db.backup(false, 0).then(function (res) {
+            // db.backup(includeFiles, mode); mode = CloneDbMode.skip (resolved in
+            // findProvider) — dumps the DB without cloning file blobs/avatars.
+            // The worker RPC returns {name, data} where data is an importable
+            // {version, created, data:{…tables…}} object (verified), so the
+            // fallback below never double-encodes a string.
+            provider.db.backup(false, __cloneSkip).then(function (res) {
                 var data = res && res.data ? res.data : res;
                 provider.saveFile({
                     content: JSON.stringify(data),
