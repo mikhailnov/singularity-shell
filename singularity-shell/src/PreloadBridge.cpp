@@ -1,4 +1,5 @@
 #include "PreloadBridge.h"
+#include "SettingsPath.h"
 
 #include <QDesktopServices>
 #include <QFile>
@@ -7,6 +8,8 @@
 #include <QWebEngineScript>
 #include <QWebEngineScriptCollection>
 #include <QWebEngineView>
+#include <QSettings>
+#include <QWebEngineProfile>
 
 PreloadBridge::PreloadBridge(QObject* parent) : QObject(parent) {}
 
@@ -52,6 +55,30 @@ void PreloadBridge::openExternal(const QString& url)
 {
     if (!url.isEmpty())
         emit externalOpenRequested(QUrl(url));
+}
+
+bool PreloadBridge::isSpellCheckEnabled() const
+{
+    if (auto* p = m_view ? m_view->page() : nullptr)
+        if (auto* prof = p->profile())
+            return prof->isSpellCheckEnabled();
+    return false;
+}
+
+void PreloadBridge::setSpellCheckEnabled(bool enabled)
+{
+    if (auto* p = m_view ? m_view->page() : nullptr) {
+        if (auto* prof = p->profile()) {
+            // Persist the user's intent; effective state also needs a language.
+            QSettings(settingsPath(), QSettings::IniFormat)
+                    .setValue(QStringLiteral("SpellCheck/Enabled"), enabled);
+            const bool effective = enabled && !prof->spellCheckLanguages().isEmpty();
+            if (prof->isSpellCheckEnabled() != effective) {
+                prof->setSpellCheckEnabled(effective);
+                emit spellCheckEnabledChanged();
+            }
+        }
+    }
 }
 
 void PreloadBridge::installOn(QWebEnginePage* page)
@@ -434,6 +461,16 @@ void PreloadBridge::installOn(QWebEnginePage* page)
             // App controller: QUIT_APP → window.close()
             var ac = window.preloadApi.appController;
             ac.QUIT_APP = wrapAsync(function () { b.windowClose(); });
+            // App controller: spell check toggle + query (native QtWebEngine).
+            ac.SPELLCHECK_ENABLED = function (enabled) {
+                var v = (enabled && typeof enabled === 'object')
+                        ? enabled.enabled : enabled;
+                b.setSpellCheckEnabled(!!v);
+                return Promise.resolve(null);
+            };
+            ac.SPELLCHECK_IS_ENABLED = function () {
+                return Promise.resolve(!!b.spellCheckEnabled);
+            };
 
             // Shell info
             window.preloadApi.shellInfo = {

@@ -71,6 +71,25 @@ static QString helperScriptPath()
     return candidates.first();  // UpdateController will log a clear failure
 }
 
+// Discover available spell-check dictionaries (.bdic) from the directory
+// QtWebEngine actually reads: QTWEBENGINE_DICTIONARIES_PATH if set, otherwise
+// <qtdata>/qtwebengine_dictionaries. Dictionaries are NOT bundled — this only
+// reports what the system provides. Mirrors Falkon's lookup.
+static QStringList discoverSpellCheckLanguages()
+{
+    QString dir = QString::fromLocal8Bit(qgetenv("QTWEBENGINE_DICTIONARIES_PATH"));
+    if (dir.isEmpty())
+        dir = QLibraryInfo::path(QLibraryInfo::DataPath)
+              + QStringLiteral("/qtwebengine_dictionaries");
+    QDir d(dir);
+    if (!d.exists())
+        return {};
+    QStringList langs;
+    for (const QString& f : d.entryList({QStringLiteral("*.bdic")}, QDir::Files))
+        langs << f.left(f.size() - 5);  // strip ".bdic"
+    return langs;
+}
+
 int main(int argc, char* argv[])
 {
     registerSgScheme();
@@ -205,6 +224,28 @@ int main(int argc, char* argv[])
 #if QT_VERSION >= QT_VERSION_CHECK(6, 4, 0)
     ws->setAttribute(QWebEngineSettings::WebRTCPublicInterfacesOnly, true);
 #endif
+
+    // --- Spell check (Falkon-style: native QtWebEngine, system .bdic) --------
+    // No dictionaries are bundled; QtWebEngine reads .bdic from
+    // QTWEBENGINE_DICTIONARIES_PATH or <qtdata>/qtwebengine_dictionaries.
+    // Enabled by default; stays off (and reports off to the vendor UI) when no
+    // dictionary is present on the system.
+    {
+        const QStringList available = discoverSpellCheckLanguages();
+        QSettings s(settingsPath(), QSettings::IniFormat);
+        s.beginGroup(QStringLiteral("SpellCheck"));
+        const bool wanted = s.value(QStringLiteral("Enabled"), true).toBool();
+        QStringList langs = s.value(QStringLiteral("Languages")).toStringList();
+        s.endGroup();
+        if (langs.isEmpty())
+            langs = available;
+        profile->setSpellCheckLanguages(langs);
+        const bool effective = wanted && !langs.isEmpty();
+        profile->setSpellCheckEnabled(effective);
+        qCInfo(lcMain) << "spellcheck: available" << available.size()
+                       << "dict(s), effective enabled =" << effective
+                       << ", languages =" << langs;
+    }
 
     // Scheme handler: bound ONCE to the resolved asset set (FR-9 step 1).
     SgSchemeHandler* handler = nullptr;

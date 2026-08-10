@@ -23,6 +23,7 @@ class PreloadBridge : public QObject
     Q_PROPERTY(QString appVersion READ appVersion CONSTANT)
     Q_PROPERTY(QString assetVersion READ assetVersion CONSTANT)
     Q_PROPERTY(bool isMaximized READ isMaximized NOTIFY maximizedChanged)
+    Q_PROPERTY(bool spellCheckEnabled READ isSpellCheckEnabled NOTIFY spellCheckEnabledChanged)
 public:
     explicit PreloadBridge(QObject* parent = nullptr);
 
@@ -33,6 +34,10 @@ public:
 
     // Sync getter exposed as Q_PROPERTY for the vendor's windowController.isMaximized.
     bool isMaximized() const;
+
+    // Spell check (native QtWebEngine). Exposed to the vendor's appController
+    // SPELLCHECK_ENABLED / SPELLCHECK_IS_ENABLED bridge calls.
+    bool isSpellCheckEnabled() const;
 
     // Injected by MainWindow on the main page (and popup pages) at startup.
     void installOn(QWebEnginePage* page);
@@ -55,12 +60,14 @@ public slots:
     // openExternal(QString). Needed because the vendor occasionally calls
     // it with no arguments, and QWebChannel requires an exact signature match.
     void openExternal(const QString& url = QString());
+    void setSpellCheckEnabled(bool enabled);
 signals:
     void minimizeRequested();
     void maximizeToggleRequested();
     void closeRequested();
     void externalOpenRequested(const QUrl& url);
     void maximizedChanged();
+    void spellCheckEnabledChanged();
 
 private:
     QString m_appVersion;
