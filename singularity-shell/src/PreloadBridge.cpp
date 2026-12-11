@@ -319,12 +319,58 @@ void PreloadBridge::installOn(QWebEnginePage* page)
         return c;
     }
 
-    // --- ipcRenderer stub (fully sufficient for vendor's needs) ---
+    // --- ipcRenderer stub ---
+    // Messages to the main process have no receiver, but keep the handlers
+    // the vendor registers for the opposite direction: its renderer-side
+    // controllers expose their entry points as
+    // ipcRenderer.on("RENDERER_CONTROLLER_CALL:<controller>:<method>"), and
+    // setContextMenuFlags() replays such a call. As in the vendor's preload,
+    // on() returns an unsubscribe function.
+    var ipcHandlers = Object.create(null);
     var ipcStub = {
         send: function () {},
-        on:   function () { return function () {}; },
-        off:  function () {}
+        on: function (channel, handler) {
+            (ipcHandlers[channel] || (ipcHandlers[channel] = [])).push(handler);
+            return function () { ipcStub.off(channel, handler); };
+        },
+        off: function (channel, handler) {
+            var handlers = ipcHandlers[channel];
+            if (!handlers) return;
+            var i = handlers.indexOf(handler);
+            if (i >= 0) handlers.splice(i, 1);
+        }
     };
+    function callRenderer(channel, args) {
+        (ipcHandlers[channel] || []).slice().forEach(function (handler) {
+            handler.apply(null, [{}].concat(args));   // Electron passes an event object first
+        });
+    }
+
+    // --- Context-menu session flags (menuController.SET_CONTEXT_MENU_FLAGS) ---
+    // The vendor draws its context menus in the page and, before each one,
+    // reports the flags of the pending `contextmenu` event to the main process
+    // (a sync IPC there). On `preferEntity` the main process leaves the menu to
+    // the page: it opens no menu of its own and answers through the renderer's
+    // OPEN_PENDING_ENTITY_CONTEXT_MENU, which opens the pending entity menu.
+    // Only some page paths have a fallback that opens it without an answer,
+    // 300 ms later. The engine's built-in context menu plays the native one
+    // here. The main process can also attach text-edit items to its answer;
+    // the shell has none to offer, so the entity menu opens without them.
+    var contextMenuEvent = null;
+    window.addEventListener('contextmenu', function (e) { contextMenuEvent = e; }, true);
+
+    var contextMenuCallId = 0;
+    function setContextMenuFlags(flags) {
+        if (!(flags && flags.preferEntity)) return;   // a plain field keeps the native edit menu
+        var event = contextMenuEvent;
+        if (!event || event.eventPhase === Event.NONE) return;   // no `contextmenu` event in flight
+        event.preventDefault();
+        var requestId = flags.requestId;
+        setTimeout(function () {   // once the page has queued the menu
+            callRenderer('RENDERER_CONTROLLER_CALL:menuController:OPEN_PENDING_ENTITY_CONTEXT_MENU',
+                         [++contextMenuCallId, requestId]);
+        }, 0);
+    }
 
     // --- Remaining controller stubs ---
     var stubs = {
@@ -352,7 +398,10 @@ void PreloadBridge::installOn(QWebEnginePage* page)
             }
         },
         importController:         makeStubController(['IMPORT_THINGS','IMPORT_OMNIFOCUS','IMPORT_TICKTICK','IMPORT_CSV','IMPORT_TODOIST','IMPORT_EVERNOTE','IMPORT_NOTION']),
-        menuController:           makeStubController(['TOOLBAR_UPDATED','SHOW_MAIN_MENU_AS_POPUP_MENU','POPUP_MENU'])
+        menuController:           Object.assign(
+            makeStubController(['TOOLBAR_UPDATED','SHOW_MAIN_MENU_AS_POPUP_MENU','POPUP_MENU',
+                                'RUN_ENTITY_MENU_TEXT_ITEM','SET_LOCKED_MENU_ITEMS']),
+            { SET_CONTEXT_MENU_FLAGS: setContextMenuFlags })
     };
 
     // --- windowController (defined first — bridge depends on it) ---
