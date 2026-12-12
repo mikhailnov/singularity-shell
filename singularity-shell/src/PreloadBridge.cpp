@@ -357,14 +357,33 @@ void PreloadBridge::installOn(QWebEnginePage* page)
     // here. The main process can also attach text-edit items to its answer;
     // the shell has none to offer, so the entity menu opens without them.
     var contextMenuEvent = null;
-    window.addEventListener('contextmenu', function (e) { contextMenuEvent = e; }, true);
+    var contextMenuCancel = null;   // the event's own preventDefault(), see isPlainField
+    window.addEventListener('contextmenu', function (e) {
+        contextMenuEvent = e;
+        contextMenuCancel = e.preventDefault.bind(e);
+        if (isPlainField(e.target))
+            e.preventDefault = function () {};
+    }, true);
+
+    // A text field without spell checking is the one target whose menu the
+    // vendor's desktop build takes away only to replace it: it cancels the
+    // `contextmenu` event and asks the main process for a native popup
+    // (POPUP_MENU), where its web build leaves the menu to the browser. The
+    // shell has no such popup, so that cancel is made a no-op and the engine's
+    // menu stays. The test is the vendor's own (isNativeInput + spellcheck).
+    function isPlainField(target) {
+        return target instanceof Element
+            && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA'
+                || target.isContentEditable || target.contentEditable === 'true')
+            && !target.spellcheck;
+    }
 
     var contextMenuCallId = 0;
     function setContextMenuFlags(flags) {
-        if (!(flags && flags.preferEntity)) return;   // a plain field keeps the native edit menu
+        if (!(flags && flags.preferEntity)) return;   // no entity menu to open
         var event = contextMenuEvent;
         if (!event || event.eventPhase === Event.NONE) return;   // no `contextmenu` event in flight
-        event.preventDefault();
+        contextMenuCancel();
         var requestId = flags.requestId;
         setTimeout(function () {   // once the page has queued the menu
             callRenderer('RENDERER_CONTROLLER_CALL:menuController:OPEN_PENDING_ENTITY_CONTEXT_MENU',
